@@ -12,6 +12,8 @@ struct process
     void *ns_application;
     int policy;
     bool volatile terminated;
+    bool volatile observed;
+    uint32_t reconcile_attempts;
 };
 
 struct process_manager

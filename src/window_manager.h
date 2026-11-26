@@ -81,6 +81,7 @@ struct window_manager
     struct table application_lost_front_switched_event;
     struct table window_animations_table;
     struct table insert_feedback;
+    struct table window_reconcile_attempt;
     pthread_mutex_t window_animations_lock;
     struct rule *rules;
     struct application **applications_to_refresh;
@@ -208,6 +209,8 @@ bool window_manager_remove_scratchpad_for_window(struct window_manager *wm, stru
 void window_manager_scratchpad_recover_windows(void);
 void window_manager_wait_for_native_fullscreen_transition(struct window *window);
 void window_manager_validate_and_check_for_windows_on_space(struct space_manager *sm, struct window_manager *wm, uint64_t sid);
+void window_manager_reconcile_application_windows(struct space_manager *sm, struct window_manager *wm, struct application *application, uint64_t serial);
+void window_manager_prune_reconcile_attempts(struct window_manager *wm);
 void window_manager_correct_for_mission_control_changes(struct space_manager *sm, struct window_manager *wm);
 void window_manager_handle_display_add_and_remove(struct space_manager *sm, struct window_manager *wm, uint32_t did);
 void window_manager_begin(struct space_manager *sm, struct window_manager *wm);

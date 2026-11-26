@@ -856,6 +856,12 @@ err:
     return result;
 }
 
+bool window_exists(uint32_t wid)
+{
+    int connection = 0;
+    return SLSGetWindowOwner(g_connection, wid, &connection) == kCGErrorSuccess && connection != 0;
+}
+
 bool window_shadow(uint32_t wid)
 {
     uint64_t tags = window_tags(wid);

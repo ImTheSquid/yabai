@@ -1713,7 +1713,16 @@ bool window_manager_add_existing_application_windows(struct space_manager *sm, s
 
             if (ts_buf_len(app_window_list) > 0) {
                 debug("%s: workaround failed to resolve all windows for %s\n", __FUNCTION__, application->name);
-                buf_push(wm->applications_to_refresh, application);
+
+                bool queued = false;
+                for (int i = 0; i < buf_len(wm->applications_to_refresh); ++i) {
+                    if (wm->applications_to_refresh[i] == application) {
+                        queued = true;
+                        break;
+                    }
+                }
+
+                if (!queued) buf_push(wm->applications_to_refresh, application);
             } else {
                 debug("%s: workaround resolved all windows for %s\n", __FUNCTION__, application->name);
             }
@@ -1743,6 +1752,56 @@ bool window_manager_add_existing_application_windows(struct space_manager *sm, s
     if (window_list_ref) CFRelease(window_list_ref);
 
     return result;
+}
+
+#define RECONCILE_BACKOFF_MAX 6
+
+// Resolving an untracked window can cost a full AX element scan, so ids that keep failing are retried at a halving rate.
+static bool window_manager_should_reconcile_window(struct window_manager *wm, uint32_t window_id, uint64_t serial)
+{
+    int attempts = (int)(intptr_t) table_find(&wm->window_reconcile_attempt, &window_id);
+    if (serial % (1ULL << min(attempts, RECONCILE_BACKOFF_MAX))) return false;
+
+    table_remove(&wm->window_reconcile_attempt, &window_id);
+    table_add(&wm->window_reconcile_attempt, &window_id, (void *)(intptr_t)(attempts + 1));
+
+    return true;
+}
+
+void window_manager_reconcile_application_windows(struct space_manager *sm, struct window_manager *wm, struct application *application, uint64_t serial)
+{
+    int window_count = 0;
+    uint32_t *window_list = window_manager_existing_application_window_list(application, &window_count);
+    if (!window_list) return;
+
+    bool attempt = false;
+    for (int i = 0; i < window_count; ++i) {
+        if (window_manager_find_window(wm, window_list[i])) continue;
+        if (window_manager_should_reconcile_window(wm, window_list[i], serial)) attempt = true;
+    }
+
+    if (attempt) {
+        debug("%s: %s has untracked windows\n", __FUNCTION__, application->name);
+        window_manager_add_existing_application_windows(sm, wm, application, -1);
+    }
+}
+
+void window_manager_prune_reconcile_attempts(struct window_manager *wm)
+{
+    uint32_t *window_list = NULL;
+
+    for (int i = 0; i < wm->window_reconcile_attempt.capacity; ++i) {
+        for (struct bucket *bucket = wm->window_reconcile_attempt.buckets[i]; bucket; bucket = bucket->next) {
+            uint32_t window_id = *(uint32_t *) bucket->key;
+            if (!window_exists(window_id) || window_manager_find_window(wm, window_id)) {
+                ts_buf_push(window_list, window_id);
+            }
+        }
+    }
+
+    for (int i = 0; i < ts_buf_len(window_list); ++i) {
+        table_remove(&wm->window_reconcile_attempt, &window_list[i]);
+    }
 }
 
 enum window_op_error window_manager_set_window_insertion(struct space_manager *sm, struct window *window, int direction)
@@ -2732,6 +2791,7 @@ void window_manager_init(struct window_manager *wm)
     table_init(&wm->application_lost_front_switched_event, 150, hash_wm, compare_wm);
     table_init(&wm->window_animations_table, 150, hash_wm, compare_wm);
     table_init(&wm->insert_feedback, 150, hash_wm, compare_wm);
+    table_init(&wm->window_reconcile_attempt, 150, hash_wm, compare_wm);
     pthread_mutex_init(&wm->window_animations_lock, NULL);
 }
 
@@ -2743,6 +2803,7 @@ void window_manager_begin(struct space_manager *sm, struct window_manager *wm)
             struct application *application = application_create(process);
 
             if (application_observe(application)) {
+                __atomic_store_n(&process->observed, true, __ATOMIC_RELEASE);
                 window_manager_add_application(wm, application);
                 window_manager_add_existing_application_windows(sm, wm, application, -1);
             } else {

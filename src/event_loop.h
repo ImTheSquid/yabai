@@ -47,6 +47,7 @@
     EVENT_TYPE_ENTRY(MENU_BAR_HIDDEN_CHANGED) \
     EVENT_TYPE_ENTRY(DOCK_DID_CHANGE_PREF) \
     EVENT_TYPE_ENTRY(SYSTEM_WOKE) \
+    EVENT_TYPE_ENTRY(WINDOW_RECONCILE) \
     EVENT_TYPE_ENTRY(DAEMON_MESSAGE)
 
 enum event_type
@@ -72,9 +73,13 @@ struct event_loop
     struct memory_pool pool;
     struct event *head;
     struct event *tail;
+    volatile bool reconcile_pending;
+    uint64_t reconcile_serial;
 };
 
 bool event_loop_begin(struct event_loop *event_loop);
 void event_loop_post(struct event_loop *event_loop, enum event_type type, void *context, int param1);
+void event_loop_request_reconcile(struct event_loop *event_loop);
+void event_loop_begin_reconcile_timer(struct event_loop *event_loop);
 
 #endif

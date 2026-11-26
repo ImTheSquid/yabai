@@ -16,6 +16,17 @@ volatile uint64_t __last_cmd_tab_time;
 // SLSRequestNotificationsForWindows subscribes nothing when given 1024 or more windows.
 #define WINDOW_NOTIFICATION_CAP 1023
 
+#define RECONCILE_INTERVAL_SECONDS 5
+#define RECONCILE_PRUNE_INTERVAL   64
+
+// A window that fails to resolve when created is usually still being set up by its application.
+static void request_reconcile_after_delay(void)
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 0.2f * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        event_loop_request_reconcile(&g_event_loop);
+    });
+}
+
 static void update_window_notifications(void)
 {
     int window_count = 0;
@@ -172,6 +183,7 @@ static EVENT_HANDLER(APPLICATION_LAUNCHED)
     }
 
     debug("%s: %s (%d)\n", __FUNCTION__, process->name, process->pid);
+    __atomic_store_n(&process->observed, true, __ATOMIC_RELEASE);
     window_manager_add_application(&g_window_manager, application);
     event_signal_push(SIGNAL_APPLICATION_LAUNCHED, application);
 
@@ -248,6 +260,8 @@ static EVENT_HANDLER(APPLICATION_LAUNCHED)
     if (workspace_is_macos_sequoia() || workspace_is_macos_tahoe()) {
         update_window_notifications();
     }
+
+    event_loop_request_reconcile(&g_event_loop);
 }
 
 static EVENT_HANDLER(APPLICATION_TERMINATED)
@@ -556,19 +570,19 @@ static EVENT_HANDLER(APPLICATION_HIDDEN)
 static EVENT_HANDLER(WINDOW_CREATED)
 {
     uint32_t window_id = ax_window_id(context);
-    if (!window_id) { CFRelease(context); return; }
+    if (!window_id) { CFRelease(context); request_reconcile_after_delay(); return; }
 
     struct window *existing_window = window_manager_find_window(&g_window_manager, window_id);
     if (existing_window) { CFRelease(context); return; }
 
     pid_t window_pid = ax_window_pid(context);
-    if (!window_pid) { CFRelease(context); return; }
+    if (!window_pid) { CFRelease(context); request_reconcile_after_delay(); return; }
 
     struct application *application = window_manager_find_application(&g_window_manager, window_pid);
-    if (!application) { CFRelease(context); return; }
+    if (!application) { CFRelease(context); request_reconcile_after_delay(); return; }
 
     struct window *window = window_manager_create_and_add_window(&g_space_manager, &g_window_manager, application, context, window_id, true);
-    if (!window) return;
+    if (!window) { request_reconcile_after_delay(); return; }
 
     int rule_len = buf_len(g_window_manager.rules);
     for (int i = 0; i < rule_len; ++i) {
@@ -1063,6 +1077,7 @@ static EVENT_HANDLER(SPACE_CHANGED)
     }
 
     event_signal_push(SIGNAL_SPACE_CHANGED, NULL);
+    event_loop_request_reconcile(&g_event_loop);
 }
 
 static EVENT_HANDLER(DISPLAY_CHANGED)
@@ -1115,6 +1130,7 @@ static EVENT_HANDLER(DISPLAY_CHANGED)
     }
 
     event_signal_push(SIGNAL_DISPLAY_CHANGED, NULL);
+    event_loop_request_reconcile(&g_event_loop);
 }
 
 static EVENT_HANDLER(DISPLAY_ADDED)
@@ -1577,6 +1593,7 @@ static EVENT_HANDLER(MISSION_CONTROL_EXIT)
 
     event_signal_push(SIGNAL_MISSION_CONTROL_EXIT, (void*)(uintptr_t)g_mission_control_mode);
     g_mission_control_mode = MISSION_CONTROL_MODE_INACTIVE;
+    event_loop_request_reconcile(&g_event_loop);
 }
 
 static EVENT_HANDLER(DOCK_DID_RESTART)
@@ -1646,6 +1663,77 @@ static EVENT_HANDLER(SYSTEM_WOKE)
     }
 
     event_signal_push(SIGNAL_SYSTEM_WOKE, NULL);
+    event_loop_request_reconcile(&g_event_loop);
+}
+
+static EVENT_HANDLER(WINDOW_RECONCILE)
+{
+    __atomic_store_n(&g_event_loop.reconcile_pending, false, __ATOMIC_RELEASE);
+
+    if (mission_control_is_active())                       return;
+    if (g_mouse_state.current_action != MOUSE_MODE_NONE)   return;
+
+    uint64_t serial = g_event_loop.reconcile_serial++;
+
+    int tracked_count = 0;
+    uint32_t *tracked_list = ts_alloc_list(uint32_t, g_window_manager.window.count);
+    struct window **stale_list = ts_alloc_list(struct window *, g_window_manager.window.count);
+    int stale_count = 0;
+
+    table_for (struct window *window, g_window_manager.window, {
+        if (window_exists(window->id)) {
+            tracked_list[tracked_count++] = window->id;
+        } else {
+            stale_list[stale_count++] = window;
+        }
+    })
+
+    for (int i = 0; i < stale_count; ++i) {
+        struct window *window = stale_list[i];
+        if (!__sync_bool_compare_and_swap(&window->id_ptr, &window->id, &window->id)) continue;
+
+        debug("%s: evicting %s %d\n", __FUNCTION__, window->application->name, window->id);
+        EVENT_HANDLER_WINDOW_DESTROYED(window, 0);
+    }
+
+    table_for (struct application *application, g_window_manager.application, {
+        window_manager_reconcile_application_windows(&g_space_manager, &g_window_manager, application, serial);
+    })
+
+    bool added = false;
+    table_for (struct window *window, g_window_manager.window, {
+        bool known = false;
+        for (int j = 0; j < tracked_count; ++j) {
+            if (tracked_list[j] == window->id) {
+                known = true;
+                break;
+            }
+        }
+
+        if (!known) {
+            added = true;
+            debug("%s: recovered %s %d\n", __FUNCTION__, window->application->name, window->id);
+            if (window_manager_is_window_eligible(window)) event_signal_push(SIGNAL_WINDOW_CREATED, window);
+        }
+    })
+
+    if (added && (workspace_is_macos_sequoia() || workspace_is_macos_tahoe())) {
+        update_window_notifications();
+    }
+
+    int display_count = 0;
+    uint32_t *display_list = display_manager_active_display_list(&display_count);
+
+    for (int i = 0; display_list && i < display_count; ++i) {
+        uint64_t sid = display_space_id(display_list[i]);
+        if (!space_is_user(sid)) continue;
+
+        window_manager_validate_and_check_for_windows_on_space(&g_space_manager, &g_window_manager, sid);
+    }
+
+    if (serial % RECONCILE_PRUNE_INTERVAL == 0) {
+        window_manager_prune_reconcile_attempts(&g_window_manager);
+    }
 }
 
 static EVENT_HANDLER(DAEMON_MESSAGE)
@@ -1737,6 +1825,39 @@ void event_loop_post(struct event_loop *event_loop, enum event_type type, void *
     __sync_bool_compare_and_swap(&event_loop->tail, tail, new_tail);
 
     sem_post(event_loop->semaphore);
+}
+
+void event_loop_request_reconcile(struct event_loop *event_loop)
+{
+    if (__sync_bool_compare_and_swap(&event_loop->reconcile_pending, false, true)) {
+        event_loop_post(event_loop, WINDOW_RECONCILE, NULL, 0);
+    }
+}
+
+// Runs on the main thread, which owns the process table. Applications that keep failing are retried at a halving rate.
+static void event_loop_reconcile_applications(struct event_loop *event_loop)
+{
+    table_for (struct process *process, g_process_manager.process, {
+        if (__atomic_load_n(&process->observed, __ATOMIC_RELAXED))     continue;
+        if (!workspace_application_is_finished_launching(process))     continue;
+        if (!workspace_application_is_observable(process))             continue;
+
+        uint32_t attempts = process->reconcile_attempts++;
+        if (attempts & (attempts - 1)) continue;
+
+        event_loop_post(event_loop, APPLICATION_LAUNCHED, process, 0);
+    })
+}
+
+void event_loop_begin_reconcile_timer(struct event_loop *event_loop)
+{
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, RECONCILE_INTERVAL_SECONDS * NSEC_PER_SEC), RECONCILE_INTERVAL_SECONDS * NSEC_PER_SEC, NSEC_PER_SEC);
+    dispatch_source_set_event_handler(timer, ^{
+        event_loop_reconcile_applications(event_loop);
+        event_loop_request_reconcile(event_loop);
+    });
+    dispatch_resume(timer);
 }
 
 bool event_loop_begin(struct event_loop *event_loop)
