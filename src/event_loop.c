@@ -570,6 +570,28 @@ static EVENT_HANDLER(APPLICATION_HIDDEN)
     event_signal_push(SIGNAL_APPLICATION_HIDDEN, application);
 }
 
+// A window that comes forward as the selected tab of its group takes the tile of the tab it replaced.
+static void tile_window_or_replace_tab(struct window *window, uint64_t sid)
+{
+    if (window_manager_window_is_background_tab(window)) {
+        window_set_flag(window, WINDOW_TAB_MEMBER);
+        return;
+    }
+
+    window_clear_flag(window, WINDOW_TAB_MEMBER);
+
+    struct view *view = space_manager_find_view(&g_space_manager, sid);
+    struct window *outgoing = window_manager_find_outgoing_tab(&g_window_manager, window->application, view);
+
+    if (outgoing) {
+        window_manager_swap_tab(&g_window_manager, view, outgoing, window);
+    } else {
+        debug("%s: tiling %s %d on space %lld\n", __FUNCTION__, window->application->name, window->id, sid);
+        view = space_manager_tile_window_on_space(&g_space_manager, window, sid);
+        window_manager_add_managed_window(&g_window_manager, window, view);
+    }
+}
+
 static EVENT_HANDLER(WINDOW_CREATED)
 {
     uint32_t window_id = ax_window_id(context);
@@ -609,8 +631,7 @@ static EVENT_HANDLER(WINDOW_CREATED)
             sid = space_manager_cursor_space();
         }
 
-        struct view *view = space_manager_tile_window_on_space(&g_space_manager, window, sid);
-        window_manager_add_managed_window(&g_window_manager, window, view);
+        tile_window_or_replace_tab(window, sid);
     }
 
     if (window_manager_is_window_eligible(window)) {
@@ -634,8 +655,13 @@ static EVENT_HANDLER(WINDOW_DESTROYED)
 
     struct view *view = window_manager_find_managed_window(&g_window_manager, window);
     if (view) {
-        space_manager_untile_window(view, window);
-        window_manager_remove_managed_window(&g_window_manager, window->id);
+        struct window *incoming = window_manager_find_incoming_tab(&g_window_manager, window, view);
+        if (incoming) {
+            window_manager_swap_tab(&g_window_manager, view, window, incoming);
+        } else {
+            space_manager_untile_window(view, window);
+            window_manager_remove_managed_window(&g_window_manager, window->id);
+        }
     }
 
     if (g_mouse_state.window == window) g_mouse_state.window = NULL;
@@ -981,16 +1007,51 @@ static void debug_tab_event(const char *event, uint32_t wid)
     debug("%s: %s %d ordered_in=%d\n", event, window ? window->application->name : "<untracked>", wid, ordered_in);
 }
 
+//
+// A tab switch posts SLS_ADDED_TO_SPACE for the incoming tab, SLS_REMOVED_FROM_SPACE for the outgoing tab and
+// SLS_WINDOW_VISIBLE for the incoming tab. The swap is made on removal; a tab that becomes visible without having
+// replaced another one was moved out of its group and is tiled as a window of its own.
+//
+
 // context is the retained AX element of the incoming tab; it is the only handle on a tab yabai has not seen.
 static EVENT_HANDLER(TABBED_WINDOW_FOCUSED)
 {
-    debug_tab_event(__FUNCTION__, (uint32_t) param1);
-    CFRelease(context);
+    uint32_t window_id = (uint32_t) param1;
+    debug_tab_event(__FUNCTION__, window_id);
+
+    if (!window_id || window_manager_find_window(&g_window_manager, window_id)) { CFRelease(context); return; }
+
+    struct application *application = window_manager_find_application(&g_window_manager, ax_window_pid(context));
+    if (!application) { CFRelease(context); return; }
+
+    struct window *window = window_manager_create_and_add_window(&g_space_manager, &g_window_manager, application, context, window_id, false);
+    if (!window) return;
+
+    window_set_flag(window, WINDOW_TAB_MEMBER);
+
+    if (window_manager_is_window_eligible(window)) {
+        event_signal_push(SIGNAL_WINDOW_CREATED, window);
+    }
+
+    if (workspace_is_macos_sequoia() || workspace_is_macos_tahoe()) {
+        update_window_notifications();
+    }
 }
 
 static EVENT_HANDLER(SLS_WINDOW_VISIBLE)
 {
-    debug_tab_event(__FUNCTION__, (uint32_t)(intptr_t) context);
+    uint32_t window_id = (uint32_t)(intptr_t) context;
+    debug_tab_event(__FUNCTION__, window_id);
+
+    struct window *window = window_manager_find_window(&g_window_manager, window_id);
+    if (!window || !window_check_flag(window, WINDOW_TAB_MEMBER)) return;
+
+    if (!__sync_bool_compare_and_swap(&window->id_ptr, &window->id, &window->id)) return;
+    if (window_manager_window_is_background_tab(window))                           return;
+    if (window_manager_find_managed_window(&g_window_manager, window))             return;
+    if (!window_manager_should_manage_window(window))                              return;
+
+    tile_window_or_replace_tab(window, window_space(window->id));
 }
 
 static EVENT_HANDLER(SLS_ADDED_TO_SPACE)
@@ -1000,7 +1061,27 @@ static EVENT_HANDLER(SLS_ADDED_TO_SPACE)
 
 static EVENT_HANDLER(SLS_REMOVED_FROM_SPACE)
 {
-    debug_tab_event(__FUNCTION__, (uint32_t)(intptr_t) context);
+    uint32_t window_id = (uint32_t)(intptr_t) context;
+    debug_tab_event(__FUNCTION__, window_id);
+
+    struct window *window = window_manager_find_window(&g_window_manager, window_id);
+    if (!window) return;
+
+    if (!__sync_bool_compare_and_swap(&window->id_ptr, &window->id, &window->id)) return;
+    if (!window_manager_window_is_background_tab(window))                          return;
+
+    window_set_flag(window, WINDOW_TAB_MEMBER);
+
+    struct view *view = window_manager_find_managed_window(&g_window_manager, window);
+    if (!view) return;
+
+    struct window *incoming = window_manager_find_incoming_tab(&g_window_manager, window, view);
+    if (incoming) {
+        window_manager_swap_tab(&g_window_manager, view, window, incoming);
+    } else {
+        // The tile is kept for a tab that is still being created; the reconcile pass releases it otherwise.
+        request_reconcile_after_delay();
+    }
 }
 
 static EVENT_HANDLER(SLS_WINDOW_DESTROYED)
@@ -1723,6 +1804,12 @@ static EVENT_HANDLER(WINDOW_RECONCILE)
     if (added && (workspace_is_macos_sequoia() || workspace_is_macos_tahoe())) {
         update_window_notifications();
     }
+
+    table_for (struct window *window, g_window_manager.window, {
+        if (window_check_flag(window, WINDOW_TAB_MEMBER) && !window_manager_window_is_background_tab(window)) {
+            window_clear_flag(window, WINDOW_TAB_MEMBER);
+        }
+    })
 
     int display_count = 0;
     uint32_t *display_list = display_manager_active_display_list(&display_count);

@@ -211,6 +211,10 @@ void window_manager_wait_for_native_fullscreen_transition(struct window *window)
 void window_manager_validate_and_check_for_windows_on_space(struct space_manager *sm, struct window_manager *wm, uint64_t sid);
 void window_manager_reconcile_application_windows(struct space_manager *sm, struct window_manager *wm, struct application *application, uint64_t serial);
 void window_manager_prune_reconcile_attempts(struct window_manager *wm);
+bool window_manager_window_is_background_tab(struct window *window);
+struct window *window_manager_find_outgoing_tab(struct window_manager *wm, struct application *application, struct view *view);
+struct window *window_manager_find_incoming_tab(struct window_manager *wm, struct window *outgoing, struct view *view);
+void window_manager_swap_tab(struct window_manager *wm, struct view *view, struct window *outgoing, struct window *incoming);
 void window_manager_correct_for_mission_control_changes(struct space_manager *sm, struct window_manager *wm);
 void window_manager_handle_display_add_and_remove(struct space_manager *sm, struct window_manager *wm, uint32_t did);
 void window_manager_begin(struct space_manager *sm, struct window_manager *wm);

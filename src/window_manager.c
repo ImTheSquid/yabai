@@ -1799,6 +1799,68 @@ void window_manager_reconcile_application_windows(struct space_manager *sm, stru
     }
 }
 
+// The windows of a native tab group share a frame; only the selected tab is ordered in and belongs to a space.
+bool window_manager_window_is_background_tab(struct window *window)
+{
+    if (window->application->is_hidden)             return false;
+    if (window_check_flag(window, WINDOW_MINIMIZE)) return false;
+    if (!window_exists(window->id))                 return false;
+
+    int space_count = 0;
+    window_space_list(window->id, &space_count);
+
+    return space_count == 0;
+}
+
+struct window *window_manager_find_outgoing_tab(struct window_manager *wm, struct application *application, struct view *view)
+{
+    table_for (struct window *window, wm->window, {
+        if (window->application != application)                     continue;
+        if (window_manager_find_managed_window(wm, window) != view) continue;
+        if (!window_manager_window_is_background_tab(window))       continue;
+
+        return window;
+    })
+
+    return NULL;
+}
+
+struct window *window_manager_find_incoming_tab(struct window_manager *wm, struct window *outgoing, struct view *view)
+{
+    table_for (struct window *window, wm->window, {
+        if (window == outgoing)                              continue;
+        if (window->application != outgoing->application)    continue;
+        if (window_manager_find_managed_window(wm, window))  continue;
+        if (!window_manager_should_manage_window(window))    continue;
+        if (window_manager_window_is_background_tab(window)) continue;
+        if (window_space(window->id) != view->sid)           continue;
+
+        return window;
+    })
+
+    return NULL;
+}
+
+void window_manager_swap_tab(struct window_manager *wm, struct view *view, struct window *outgoing, struct window *incoming)
+{
+    if (!view_swap_node_window(view, outgoing->id, incoming->id)) return;
+
+    debug("%s: %s %d -> %d\n", __FUNCTION__, incoming->application->name, outgoing->id, incoming->id);
+
+    window_manager_remove_managed_window(wm, outgoing->id);
+    window_manager_add_managed_window(wm, incoming, view);
+    window_manager_adjust_layer(outgoing, LAYER_NORMAL);
+    window_manager_adjust_layer(incoming, LAYER_BELOW);
+    window_set_flag(outgoing, WINDOW_TAB_MEMBER);
+    window_clear_flag(incoming, WINDOW_TAB_MEMBER);
+
+    if (space_is_visible(view->sid)) {
+        window_node_flush(view_find_window_node(view, incoming->id));
+    } else {
+        view_set_flag(view, VIEW_IS_DIRTY);
+    }
+}
+
 void window_manager_prune_reconcile_attempts(struct window_manager *wm)
 {
     uint32_t *window_list = NULL;
