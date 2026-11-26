@@ -5,8 +5,8 @@ bool workspace_event_handler_begin(void **context)
     SUPPORTED_MACOS_VERSION_LIST
 #undef SUPPORT_MACOS_VERSION
 
-    // Newer releases take the tahoe code paths.
-    _workspace_is_macos_version_tahoe |= version.majorVersion > 26;
+    // Newer releases take the goldengate code paths.
+    _workspace_is_macos_version_goldengate |= version.majorVersion > 27;
 
     workspace_context *ws_context = [workspace_context alloc];
     if (!ws_context) return false;
