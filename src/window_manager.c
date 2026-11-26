@@ -1756,16 +1756,22 @@ bool window_manager_add_existing_application_windows(struct space_manager *sm, s
 
 #define RECONCILE_BACKOFF_MAX 6
 
-// Resolving an untracked window can cost a full AX element scan, so ids that keep failing are retried at a halving rate.
-static bool window_manager_should_reconcile_window(struct window_manager *wm, uint32_t window_id, uint64_t serial)
+//
+// Resolving a window that the AX window list omits costs a full AX element scan. A window is only scanned for
+// once it has stayed untracked across passes, which excludes windows that are closing, and then at a halving rate.
+//
+
+static bool window_manager_should_scan_for_window(struct window_manager *wm, uint32_t window_id, uint64_t serial)
 {
     int attempts = (int)(intptr_t) table_find(&wm->window_reconcile_attempt, &window_id);
-    if (serial % (1ULL << min(attempts, RECONCILE_BACKOFF_MAX))) return false;
+    bool scan = attempts > 0 && serial % (1ULL << min(attempts, RECONCILE_BACKOFF_MAX)) == 0;
 
-    table_remove(&wm->window_reconcile_attempt, &window_id);
-    table_add(&wm->window_reconcile_attempt, &window_id, (void *)(intptr_t)(attempts + 1));
+    if (attempts == 0 || scan) {
+        table_remove(&wm->window_reconcile_attempt, &window_id);
+        table_add(&wm->window_reconcile_attempt, &window_id, (void *)(intptr_t)(attempts + 1));
+    }
 
-    return true;
+    return scan;
 }
 
 void window_manager_reconcile_application_windows(struct space_manager *sm, struct window_manager *wm, struct application *application, uint64_t serial)
@@ -1774,15 +1780,22 @@ void window_manager_reconcile_application_windows(struct space_manager *sm, stru
     uint32_t *window_list = window_manager_existing_application_window_list(application, &window_count);
     if (!window_list) return;
 
-    bool attempt = false;
+    bool untracked = false;
+    bool scan = false;
+
     for (int i = 0; i < window_count; ++i) {
         if (window_manager_find_window(wm, window_list[i])) continue;
-        if (window_manager_should_reconcile_window(wm, window_list[i], serial)) attempt = true;
+
+        untracked = true;
+        if (window_manager_should_scan_for_window(wm, window_list[i], serial)) scan = true;
     }
 
-    if (attempt) {
-        debug("%s: %s has untracked windows\n", __FUNCTION__, application->name);
+    if (scan) {
+        debug("%s: scanning for untracked windows of %s\n", __FUNCTION__, application->name);
         window_manager_add_existing_application_windows(sm, wm, application, -1);
+    } else if (untracked) {
+        int count;
+        window_manager_add_application_windows(sm, wm, application, &count);
     }
 }
 
