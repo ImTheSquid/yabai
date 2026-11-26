@@ -1789,6 +1789,11 @@ static void *event_loop_run(void *context)
                 if (!next) goto empty;
             } while (!__sync_bool_compare_and_swap(&event_loop->head, head, next));
 
+            __atomic_add_fetch(&event_loop->handled, 1, __ATOMIC_RELEASE);
+            if (__atomic_exchange_n(&event_loop->overflowed, false, __ATOMIC_ACQ_REL)) {
+                event_loop_request_reconcile(event_loop);
+            }
+
             switch (__atomic_load_n(&next->type, __ATOMIC_RELAXED)) {
 #define EVENT_TYPE_ENTRY(value) case value: EVENT_HANDLER_##value(__atomic_load_n(&next->context, __ATOMIC_RELAXED), __atomic_load_n(&next->param1, __ATOMIC_RELAXED)); break;
                 EVENT_TYPE_LIST
@@ -1809,10 +1814,51 @@ empty:
     return NULL;
 }
 
+// Slots held back from the ring so that concurrent posters cannot reach an event that is still queued.
+#define EVENT_QUEUE_RESERVE 16
+
+static void event_loop_discard(enum event_type type, void *context, int param1)
+{
+    switch (type) {
+    case WINDOW_CREATED:
+    case TABBED_WINDOW_FOCUSED:
+    case MOUSE_DOWN:
+    case MOUSE_UP:
+    case MOUSE_DRAGGED:
+    case MOUSE_MOVED: {
+        CFRelease(context);
+    } break;
+    case DAEMON_MESSAGE: {
+        socket_close(param1);
+    } break;
+    default: break;
+    }
+}
+
 void event_loop_post(struct event_loop *event_loop, enum event_type type, void *context, int param1)
 {
     bool success;
     struct event *tail, *new_tail;
+
+    //
+    // The pool is a ring that wraps onto its oldest slot, so a post is refused once the backlog would reach an unhandled event.
+    // Pointer motion is refused at half of that, leaving the remainder for events that cannot be regenerated.
+    //
+
+    uint64_t capacity = event_loop->pool.size / sizeof(struct event) - EVENT_QUEUE_RESERVE;
+    uint64_t limit = (type == MOUSE_MOVED || type == MOUSE_DRAGGED) ? capacity / 2 : capacity;
+    uint64_t backlog = __atomic_add_fetch(&event_loop->posted, 1, __ATOMIC_ACQ_REL) - __atomic_load_n(&event_loop->handled, __ATOMIC_ACQUIRE);
+
+    if (backlog > limit) {
+        __atomic_sub_fetch(&event_loop->posted, 1, __ATOMIC_ACQ_REL);
+        event_loop_discard(type, context, param1);
+
+        if (!__atomic_exchange_n(&event_loop->overflowed, true, __ATOMIC_ACQ_REL)) {
+            debug("%s: queue is full, dropping events\n", __FUNCTION__);
+        }
+
+        return;
+    }
 
     new_tail = memory_pool_push(&event_loop->pool, sizeof(struct event));
     __atomic_store_n(&new_tail->type, type, __ATOMIC_RELEASE);

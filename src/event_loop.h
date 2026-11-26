@@ -73,6 +73,9 @@ struct event_loop
     struct memory_pool pool;
     struct event *head;
     struct event *tail;
+    volatile uint64_t posted;
+    volatile uint64_t handled;
+    volatile bool overflowed;
     volatile bool reconcile_pending;
     uint64_t reconcile_serial;
 };
