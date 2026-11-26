@@ -13,6 +13,7 @@ struct process
     int policy;
     bool volatile terminated;
     bool volatile observed;
+    int observe_attempts;
     uint32_t reconcile_attempts;
 };
 

@@ -19,6 +19,9 @@ volatile uint64_t __last_cmd_tab_time;
 #define RECONCILE_INTERVAL_SECONDS 5
 #define RECONCILE_PRUNE_INTERVAL   64
 
+// Past this many fast retries an unobservable application is left to the reconcile timer.
+#define APPLICATION_OBSERVE_RETRY_MAX 20
+
 // A window that fails to resolve when created is usually still being set up by its application.
 static void request_reconcile_after_delay(void)
 {
@@ -160,7 +163,7 @@ static EVENT_HANDLER(APPLICATION_LAUNCHED)
     if (application) { return; } else { application = application_create(process); }
 
     if (!application_observe(application)) {
-        bool ax_retry = application->ax_retry;
+        bool ax_retry = application->ax_retry && ++process->observe_attempts < APPLICATION_OBSERVE_RETRY_MAX;
 
         application_unobserve(application);
         application_destroy(application);

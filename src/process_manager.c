@@ -62,6 +62,7 @@ static struct process *process_create(ProcessSerialNumber psn, pid_t pid)
     process->psn = psn;
     process->pid = pid;
     process->name = process_name;
+    process->observe_attempts = 0;
     process->reconcile_attempts = 0;
     __atomic_store_n(&process->observed, false, __ATOMIC_RELEASE);
     __atomic_store_n(&process->terminated, false, __ATOMIC_RELEASE);
