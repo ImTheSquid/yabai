@@ -1114,8 +1114,16 @@ static EVENT_HANDLER(SLS_SPACE_CREATED)
     } else if (type == 3) {
         if (workspace_is_macos_goldengate()) {
             debug("%s: MISSION_CONTROL_ENTER %lld\n", __FUNCTION__, sid);
+            bool is_first = !g_mission_control_sid;
             g_mission_control_sid = sid;
             event_loop_post(&g_event_loop, MISSION_CONTROL_SHOW_ALL_WINDOWS, NULL, 0);
+
+            // Display reconfiguration also creates type 3 spaces, so confirm against the Dock overlay.
+            if (is_first) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1.0f * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    event_loop_post(&g_event_loop, MISSION_CONTROL_CHECK_FOR_EXIT, NULL, 0);
+                });
+            }
         }
     }
 }
@@ -1640,6 +1648,7 @@ static EVENT_HANDLER(MISSION_CONTROL_CHECK_FOR_EXIT)
 
     CFArrayRef window_list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, 0);
     int window_count = CFArrayGetCount(window_list);
+    uint64_t overlay_layer = workspace_is_macos_goldengate() ? 20 : 18;
     bool found = false;
 
     for (int i = 0; i < window_count; ++i) {
@@ -1656,7 +1665,7 @@ static EVENT_HANDLER(MISSION_CONTROL_CHECK_FOR_EXIT)
 
         uint64_t layer = 0;
         CFNumberGetValue(layer_ref, CFNumberGetType(layer_ref), &layer);
-        if (layer != 18) continue;
+        if (layer != overlay_layer) continue;
 
         if (CFEqual(CFSTR("Dock"), owner)) {
             found = true;
@@ -1692,6 +1701,7 @@ static EVENT_HANDLER(MISSION_CONTROL_EXIT)
 
     event_signal_push(SIGNAL_MISSION_CONTROL_EXIT, (void*)(uintptr_t)g_mission_control_mode);
     g_mission_control_mode = MISSION_CONTROL_MODE_INACTIVE;
+    g_mission_control_sid = 0;
     event_loop_request_reconcile(&g_event_loop);
 }
 
